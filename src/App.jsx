@@ -68,10 +68,13 @@ function Authed({ session }) {
 
   return (
     <div style={{ minHeight: '100vh' }}>
-      <SignOutBar email={user.email} />
       {/* window.storage is set synchronously above before first paint of
           TaskManager's effects; key remounts per user. */}
-      <TaskManager key={user.id} />
+      <TaskManager
+        key={user.id}
+        userEmail={user.email}
+        onSignOut={() => supabase.auth.signOut()}
+      />
     </div>
   )
 }

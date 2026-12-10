@@ -21,7 +21,10 @@ import {
   Table as TableIcon,
   ArrowUpDown,
   GripVertical,
+  LogOut,
+  Download,
 } from 'lucide-react'
+import ExcelJS from 'exceljs'
 
 // ===========================================================================
 // Constants
@@ -98,8 +101,8 @@ function hashIndex(str, mod) {
 function useSyncedState() {
   const [tasks, setTasks] = useState([])
   const [prefs, setPrefs] = useState({
-    dark: true,
-    view: 'list',
+    dark: false,
+    view: 'board',
     tagColors: {},
     notify: false,
   })
@@ -203,16 +206,17 @@ function themeVars(dark) {
         '--pop': '#1a1a26',
       }
     : {
-        '--bg': '#f4f4fb',
-        '--bg2': 'radial-gradient(1200px 700px at 85% -10%, rgba(139,92,246,0.12), transparent), radial-gradient(900px 600px at 0% 0%, rgba(99,102,241,0.10), transparent), #f4f4fb',
-        '--panel': '#ffffff',
-        '--panel2': '#ffffff',
-        '--text': '#1d1d29',
-        '--muted': 'rgba(29,29,41,0.55)',
-        '--border': 'rgba(0,0,0,0.09)',
-        '--border2': 'rgba(0,0,0,0.16)',
-        '--shadow': '0 14px 40px rgba(30,30,60,0.10)',
-        '--chip': 'rgba(99,102,241,0.08)',
+        '--bg': '#f6f8fc',
+        '--bg2':
+          'radial-gradient(1100px 600px at 85% -10%, rgba(30,34,170,0.08), transparent), radial-gradient(900px 550px at 5% 0%, rgba(59,130,246,0.08), transparent), #f6f8fc',
+        '--panel': 'rgba(255,255,255,0.86)',
+        '--panel2': 'rgba(255,255,255,0.95)',
+        '--text': '#111827',
+        '--muted': 'rgba(17,24,39,0.58)',
+        '--border': 'rgba(15,23,42,0.08)',
+        '--border2': 'rgba(15,23,42,0.15)',
+        '--shadow': '0 10px 32px rgba(15,23,42,0.06)',
+        '--chip': 'rgba(30,34,170,0.08)',
         '--pop': '#ffffff',
       }
 }
@@ -220,15 +224,25 @@ function themeVars(dark) {
 // ===========================================================================
 // Main component
 // ===========================================================================
-export default function TaskManager() {
+export default function TaskManager({ userEmail, onSignOut }) {
   const { tasks, setTasks, prefs, setPrefs, loaded } = useSyncedState()
 
   const [statusFilter, setStatusFilter] = useState('all') // all|today|upcoming|inprogress|completed
   const [categoryFilter, setCategoryFilter] = useState(null)
   const [tagFilter, setTagFilter] = useState(null)
+  const [dateFilter, setDateFilter] = useState('')
   const [search, setSearch] = useState('')
   const [editing, setEditing] = useState(null) // task being edited in modal
+  const [confirmState, setConfirmState] = useState(null) // shadcn-style AlertDialog state
+  const [toast, setToast] = useState(null) // shadcn-style Toast notification
+  const toastTimerRef = useRef(null)
   const notifiedRef = useRef(new Set())
+
+  const showToast = useCallback((type, message) => {
+    setToast({ type, message })
+    if (toastTimerRef.current) clearTimeout(toastTimerRef.current)
+    toastTimerRef.current = setTimeout(() => setToast(null), 4000)
+  }, [])
 
   const dark = prefs.dark
   const view = prefs.view
@@ -247,8 +261,20 @@ export default function TaskManager() {
   }, [setTasks])
 
   const deleteTask = useCallback((id) => {
-    setTasks((prev) => prev.filter((t) => t.id !== id))
-  }, [setTasks])
+    const target = tasks.find((t) => t.id === id)
+    setConfirmState({
+      title: 'Delete task?',
+      description: target
+        ? `This will permanently delete "${target.title}". This action cannot be undone.`
+        : 'This action cannot be undone.',
+      confirmLabel: 'Delete',
+      destructive: true,
+      onConfirm: () => {
+        setTasks((prev) => prev.filter((t) => t.id !== id))
+        showToast('success', 'Task deleted.')
+      },
+    })
+  }, [tasks, setTasks, showToast])
 
   // Move a task for the board: change status and insert before `beforeId`
   // (or to the end of the column when null).
@@ -314,6 +340,7 @@ export default function TaskManager() {
       }
       if (categoryFilter && t.category !== categoryFilter) return false
       if (tagFilter && !(t.tags || []).includes(tagFilter)) return false
+      if (dateFilter && t.dueDate !== dateFilter) return false
       if (q) {
         const hay = [
           t.title,
@@ -328,7 +355,7 @@ export default function TaskManager() {
       }
       return true
     })
-  }, [tasks, statusFilter, categoryFilter, tagFilter, search])
+  }, [tasks, statusFilter, categoryFilter, tagFilter, dateFilter, search])
 
   // --- completion stats ---------------------------------------------------
   const stats = useMemo(() => {
@@ -379,8 +406,145 @@ export default function TaskManager() {
     setPref({ notify: !prefs.notify })
   }
 
+  // --- deadline alerts (approaching & overdue) ----------------------------
+  const deadlineAlerts = useMemo(() => {
+    const now = Date.now()
+    const today = todayStr()
+    const overdue = []
+    const approaching = []
+    tasks.forEach((t) => {
+      if (t.status === 'completed' || !t.dueDate) return
+      const dt = new Date(`${t.dueDate}T${t.dueTime || '23:59'}:00`)
+      const diffMs = dt.getTime() - now
+      if (diffMs < 0) {
+        overdue.push(t)
+      } else if (t.dueDate === today || diffMs <= 24 * 60 * 60 * 1000) {
+        approaching.push(t)
+      }
+    })
+    return { overdue, approaching }
+  }, [tasks])
+
   // --- active filter bar --------------------------------------------------
-  const hasActiveFilter = categoryFilter || tagFilter || search
+  const hasActiveFilter = categoryFilter || tagFilter || dateFilter || search
+
+  async function exportToExcel() {
+    if (filtered.length === 0) {
+      showToast('warning', 'No tasks to export. Add a task or clear your filters first.')
+      return
+    }
+    const wb = new ExcelJS.Workbook()
+    wb.creator = 'AMC Daily Task Tracker'
+    wb.created = new Date()
+
+    const ws = wb.addWorksheet('Tasks', {
+      views: [{ state: 'frozen', ySplit: 4 }],
+    })
+
+    // Title banner
+    ws.mergeCells('A1:I1')
+    const titleCell = ws.getCell('A1')
+    titleCell.value = `AMC Daily Task Tracker — Exported ${todayStr()}`
+    titleCell.font = { name: 'Calibri', size: 14, bold: true, color: { argb: 'FFFFFFFF' } }
+    titleCell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF1E22AA' } }
+    titleCell.alignment = { vertical: 'middle', horizontal: 'left', indent: 1 }
+    ws.getRow(1).height = 30
+
+    // Summary row
+    const todoCount = filtered.filter((t) => t.status === 'todo').length
+    const progCount = filtered.filter((t) => t.status === 'inprogress').length
+    const doneCount = filtered.filter((t) => t.status === 'completed').length
+    ws.mergeCells('A2:I2')
+    const sumCell = ws.getCell('A2')
+    sumCell.value = `Total: ${filtered.length}   |   To Do: ${todoCount}   |   In Progress: ${progCount}   |   Completed: ${doneCount}`
+    sumCell.font = { name: 'Calibri', size: 10, italic: true, color: { argb: 'FF334155' } }
+    sumCell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFF1F5F9' } }
+    sumCell.alignment = { vertical: 'middle', horizontal: 'left', indent: 1 }
+    ws.getRow(2).height = 20
+
+    ws.getRow(3).height = 8
+
+    // Header row
+    const headers = ['#', 'Title', 'Status', 'Priority', 'Category', 'Due Date', 'Due Time', 'Tags', 'Notes / Risk']
+    const headerRow = ws.getRow(4)
+    headerRow.values = headers
+    headerRow.height = 24
+    headerRow.eachCell((cell) => {
+      cell.font = { name: 'Calibri', size: 11, bold: true, color: { argb: 'FFFFFFFF' } }
+      cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF1E22AA' } }
+      cell.alignment = { vertical: 'middle', horizontal: 'left' }
+      cell.border = {
+        top: { style: 'thin', color: { argb: 'FFCBD5E1' } },
+        bottom: { style: 'thin', color: { argb: 'FFCBD5E1' } },
+      }
+    })
+
+    const statusLabel = { todo: 'To Do', inprogress: 'In Progress', completed: 'Completed' }
+    const statusColor = {
+      todo: 'FF475569',
+      inprogress: 'FFD97706',
+      completed: 'FF059669',
+    }
+    const prioColor = {
+      high: 'FFDC2626',
+      medium: 'FFD97706',
+      low: 'FF2563EB',
+    }
+
+    filtered.forEach((t, idx) => {
+      const row = ws.addRow([
+        idx + 1,
+        t.title || '',
+        statusLabel[t.status] || t.status || 'To Do',
+        (t.priority || 'medium').toUpperCase(),
+        t.category || '—',
+        t.dueDate || '—',
+        t.dueTime || '—',
+        (t.tags || []).join(', ') || '—',
+        [t.notes, t.risk].filter(Boolean).join(' | ') || '—',
+      ])
+      row.height = 20
+      const bg = idx % 2 === 0 ? 'FFFFFFFF' : 'FFF8FAFC'
+      row.eachCell((cell, colNumber) => {
+        cell.font = { name: 'Calibri', size: 10.5, color: { argb: 'FF0F172A' } }
+        cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: bg } }
+        cell.alignment = { vertical: 'middle', horizontal: colNumber === 1 ? 'center' : 'left', wrapText: true }
+        cell.border = {
+          bottom: { style: 'hair', color: { argb: 'FFE2E8F0' } },
+        }
+        if (colNumber === 3) {
+          cell.font = { name: 'Calibri', size: 10.5, bold: true, color: { argb: statusColor[t.status] || 'FF475569' } }
+        }
+        if (colNumber === 4) {
+          cell.font = { name: 'Calibri', size: 10.5, bold: true, color: { argb: prioColor[t.priority] || 'FF475569' } }
+        }
+      })
+    })
+
+    ws.columns = [
+      { width: 6 },
+      { width: 34 },
+      { width: 14 },
+      { width: 12 },
+      { width: 18 },
+      { width: 14 },
+      { width: 12 },
+      { width: 22 },
+      { width: 34 },
+    ]
+    ws.autoFilter = { from: 'A4', to: 'I4' }
+
+    const buf = await wb.xlsx.writeBuffer()
+    const blob = new Blob([buf], {
+      type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+    })
+    const url = URL.createObjectURL(blob)
+    const a = document.createElement('a')
+    a.href = url
+    a.download = `AMC-Tasks-${todayStr()}.xlsx`
+    a.click()
+    URL.revokeObjectURL(url)
+  }
 
   if (!loaded) {
     return (
@@ -413,31 +577,100 @@ export default function TaskManager() {
     >
       <StyleBlock />
 
-      <div style={{ maxWidth: 1100, margin: '0 auto', padding: '24px 20px 80px' }}>
-        {/* Header */}
-        <header
+      {/* Responsive AMC campus background image + soft gradient overlay */}
+      <div
+        aria-hidden="true"
+        style={{
+          position: 'fixed',
+          inset: 0,
+          pointerEvents: 'none',
+          zIndex: 0,
+          backgroundImage: `url('/amc-campus-bg.webp'), url('/amc-campus-bg.jpg')`,
+          backgroundSize: 'cover',
+          backgroundPosition: 'center bottom',
+          backgroundRepeat: 'no-repeat',
+          opacity: dark ? 0.14 : 0.28,
+        }}
+      />
+      <div
+        aria-hidden="true"
+        style={{
+          position: 'fixed',
+          inset: 0,
+          pointerEvents: 'none',
+          zIndex: 0,
+          background: dark
+            ? 'linear-gradient(180deg, rgba(11,11,18,0.94) 0%, rgba(11,11,18,0.82) 55%, rgba(11,11,18,0.90) 100%)'
+            : 'linear-gradient(180deg, rgba(246,248,252,0.92) 0%, rgba(246,248,252,0.72) 50%, rgba(246,248,252,0.85) 100%)',
+        }}
+      />
+
+      {/* Unified Top Navigation Bar with AMC Logo */}
+      <nav
+        style={{
+          position: 'sticky',
+          top: 0,
+          zIndex: 30,
+          backdropFilter: 'blur(14px)',
+          WebkitBackdropFilter: 'blur(14px)',
+          background: dark ? 'rgba(11,11,18,0.82)' : 'rgba(255,255,255,0.84)',
+          borderBottom: '1px solid var(--border)',
+        }}
+      >
+        <div
           style={{
+            maxWidth: 1100,
+            margin: '0 auto',
+            padding: '10px 20px',
             display: 'flex',
             alignItems: 'center',
             justifyContent: 'space-between',
-            gap: 16,
+            gap: 12,
             flexWrap: 'wrap',
-            marginBottom: 20,
           }}
         >
-          <div style={{ display: 'flex', alignItems: 'center', gap: 14 }}>
-            <ProgressRing pct={stats.pct} />
-            <div>
-              <h1 style={{ margin: 0, fontSize: 24, letterSpacing: -0.5 }}>
-                My Tasks
-              </h1>
-              <div style={{ fontSize: 13, color: 'var(--muted)' }}>
-                {stats.done} of {stats.total} done · {stats.pct}% complete
-              </div>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+            <img
+              src="/AMC Logo.jpg"
+              onError={(e) => {
+                e.currentTarget.onerror = null
+                e.currentTarget.src = '/amc-college-lg.webp'
+              }}
+              alt="AMC Logo"
+              style={{
+                height: 34,
+                width: 'auto',
+                maxWidth: 120,
+                objectFit: 'contain',
+                borderRadius: 6,
+                flexShrink: 0,
+              }}
+            />
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+              <span style={{ color: 'var(--border2)', fontSize: 14 }}>|</span>
+              <span style={{ fontSize: 13, color: 'var(--muted)', fontWeight: 600 }}>
+                Daily Task Tracker
+              </span>
             </div>
           </div>
 
-          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+            {userEmail && (
+              <span
+                style={{
+                  fontSize: 12.5,
+                  color: 'var(--muted)',
+                  marginRight: 4,
+                  maxWidth: 200,
+                  overflow: 'hidden',
+                  textOverflow: 'ellipsis',
+                  whiteSpace: 'nowrap',
+                }}
+                title={userEmail}
+              >
+                {userEmail}
+              </span>
+            )}
             <IconToggle
               on={prefs.notify}
               onClick={toggleNotify}
@@ -452,12 +685,131 @@ export default function TaskManager() {
               onIcon={<Moon size={16} />}
               offIcon={<Sun size={16} />}
             />
+            {onSignOut && (
+              <button
+                onClick={() =>
+                  setConfirmState({
+                    title: 'Sign out?',
+                    description: 'Are you sure you want to sign out of AMC Daily Task Tracker?',
+                    confirmLabel: 'Sign out',
+                    destructive: false,
+                    onConfirm: onSignOut,
+                  })
+                }
+                style={{
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  gap: 6,
+                  padding: '6px 12px',
+                  borderRadius: 9,
+                  border: '1px solid var(--border2)',
+                  background: 'var(--panel)',
+                  color: 'var(--text)',
+                  fontSize: 12.5,
+                  fontWeight: 500,
+                  cursor: 'pointer',
+                }}
+              >
+                <LogOut size={14} /> Sign out
+              </button>
+            )}
+          </div>
+        </div>
+      </nav>
+
+      <div style={{ position: 'relative', zIndex: 1, maxWidth: 1100, margin: '0 auto', padding: '24px 20px 80px' }}>
+        {/* Header */}
+        <header
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: 16,
+            flexWrap: 'wrap',
+            marginBottom: 20,
+          }}
+        >
+          <div style={{ display: 'flex', alignItems: 'center', gap: 14 }}>
+            <ProgressRing pct={stats.pct} />
+            <div>
+              <h1 style={{ margin: 0, fontSize: 26, letterSpacing: -0.6 }}>
+                My <span style={{ color: dark ? '#818cf8' : '#1e22aa' }}>Tasks</span>
+              </h1>
+              <div style={{ fontSize: 13, color: 'var(--muted)' }}>
+                {stats.done} of {stats.total} done · {stats.pct}% complete
+              </div>
+            </div>
           </div>
         </header>
 
         {/* Per-category progress */}
         {Object.keys(stats.byCat).length > 0 && (
           <CategoryBars byCat={stats.byCat} onPick={setCategoryFilter} />
+        )}
+
+        {/* Deadline Alerts Banner (Overdue & Approaching) */}
+        {(deadlineAlerts.overdue.length > 0 || deadlineAlerts.approaching.length > 0) && (
+          <div
+            style={{
+              display: 'flex',
+              flexDirection: 'column',
+              gap: 8,
+              marginBottom: 16,
+            }}
+          >
+            {deadlineAlerts.overdue.length > 0 && (
+              <div
+                role="alert"
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  gap: 12,
+                  padding: '10px 14px',
+                  borderRadius: 10,
+                  border: '1px solid rgba(239,68,68,0.30)',
+                  background: dark ? 'rgba(239,68,68,0.12)' : 'rgba(254,242,242,0.92)',
+                  color: dark ? '#fca5a5' : '#991b1b',
+                  fontSize: 13,
+                }}
+              >
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                  <AlertTriangle size={16} style={{ flexShrink: 0 }} />
+                  <span>
+                    <strong>{deadlineAlerts.overdue.length} deadline passed:</strong>{' '}
+                    {deadlineAlerts.overdue.slice(0, 3).map((t) => t.title).join(', ')}
+                    {deadlineAlerts.overdue.length > 3 ? ` +${deadlineAlerts.overdue.length - 3} more` : ''}
+                  </span>
+                </div>
+              </div>
+            )}
+            {deadlineAlerts.approaching.length > 0 && (
+              <div
+                role="alert"
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  gap: 12,
+                  padding: '10px 14px',
+                  borderRadius: 10,
+                  border: '1px solid rgba(245,158,11,0.35)',
+                  background: dark ? 'rgba(245,158,11,0.12)' : 'rgba(255,251,235,0.92)',
+                  color: dark ? '#fcd34d' : '#92400e',
+                  fontSize: 13,
+                }}
+              >
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                  <Clock size={16} style={{ flexShrink: 0 }} />
+                  <span>
+                    <strong>{deadlineAlerts.approaching.length} approaching deadline:</strong>{' '}
+                    {deadlineAlerts.approaching.slice(0, 3).map((t) => t.title).join(', ')}
+                    {deadlineAlerts.approaching.length > 3 ? ` +${deadlineAlerts.approaching.length - 3} more` : ''}
+                  </span>
+                </div>
+              </div>
+            )}
+          </div>
         )}
 
         {/* Add box */}
@@ -501,6 +853,14 @@ export default function TaskManager() {
 
           <div style={{ flex: 1 }} />
 
+          <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+            <DatePicker
+              date={dateFilter}
+              time=""
+              onChange={(d) => setDateFilter(d)}
+            />
+          </div>
+
           <div className="ptm-search">
             <Search size={15} style={{ color: 'var(--muted)' }} />
             <input
@@ -516,6 +876,28 @@ export default function TaskManager() {
           </div>
 
           <ViewSwitch view={view} onChange={(v) => setPref({ view: v })} />
+
+          <button
+            onClick={exportToExcel}
+            title="Export filtered tasks to styled Excel (.xlsx)"
+            style={{
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: 6,
+              height: 36,
+              padding: '0 12px',
+              borderRadius: 10,
+              border: '1px solid rgba(30,34,170,0.22)',
+              background: dark ? 'rgba(129,140,248,0.16)' : '#1e22aa',
+              color: '#ffffff',
+              fontSize: 13,
+              fontWeight: 600,
+              cursor: 'pointer',
+              boxShadow: '0 4px 12px rgba(30,34,170,0.18)',
+            }}
+          >
+            <Download size={14} /> Export Excel
+          </button>
         </div>
 
         {/* Active filter bar */}
@@ -531,6 +913,17 @@ export default function TaskManager() {
             }}
           >
             <span style={{ color: 'var(--muted)' }}>Filters:</span>
+            {dateFilter && (
+              <span className="ptm-chip">
+                Date: {dateFilter}
+                <button
+                  className="ptm-iconbtn"
+                  onClick={() => setDateFilter('')}
+                >
+                  <X size={12} />
+                </button>
+              </span>
+            )}
             {categoryFilter && (
               <FilterChip label={`Category: ${categoryFilter}`} onClear={() => setCategoryFilter(null)} />
             )}
@@ -606,6 +999,7 @@ export default function TaskManager() {
             onSubmit={(patch) => {
               updateTask(editing.id, patch)
               setEditing(null)
+              showToast('success', 'Task updated.')
             }}
             onDelete={() => {
               deleteTask(editing.id)
@@ -613,6 +1007,92 @@ export default function TaskManager() {
             }}
           />
         </Modal>
+      )}
+
+      {/* shadcn/ui-style Confirmation AlertDialog */}
+      {confirmState && (
+        <Modal onClose={() => setConfirmState(null)}>
+          <div style={{ padding: 4, maxWidth: 400 }}>
+            <h3 style={{ margin: '0 0 8px', fontSize: 17, fontWeight: 700, color: 'var(--text)' }}>
+              {confirmState.title}
+            </h3>
+            <p style={{ margin: '0 0 20px', fontSize: 13.5, color: 'var(--muted)', lineHeight: 1.5 }}>
+              {confirmState.description}
+            </p>
+            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 10 }}>
+              <button
+                onClick={() => setConfirmState(null)}
+                style={{
+                  padding: '8px 14px',
+                  borderRadius: 8,
+                  border: '1px solid var(--border2)',
+                  background: 'var(--panel)',
+                  color: 'var(--text)',
+                  fontSize: 13,
+                  fontWeight: 500,
+                  cursor: 'pointer',
+                }}
+              >
+                Cancel
+              </button>
+              <button
+                onClick={() => {
+                  const fn = confirmState.onConfirm
+                  setConfirmState(null)
+                  fn?.()
+                }}
+                style={{
+                  padding: '8px 14px',
+                  borderRadius: 8,
+                  border: 'none',
+                  background: confirmState.destructive ? '#dc2626' : '#1e22aa',
+                  color: '#ffffff',
+                  fontSize: 13,
+                  fontWeight: 600,
+                  cursor: 'pointer',
+                }}
+              >
+                {confirmState.confirmLabel || 'Confirm'}
+              </button>
+            </div>
+          </div>
+        </Modal>
+      )}
+
+      {/* shadcn/ui-style Toast Notification */}
+      {toast && (
+        <div
+          role="status"
+          style={{
+            position: 'fixed',
+            bottom: 24,
+            right: 24,
+            zIndex: 100,
+            display: 'flex',
+            alignItems: 'center',
+            gap: 10,
+            padding: '12px 16px',
+            borderRadius: 10,
+            border: '1px solid var(--border2)',
+            background: 'var(--pop)',
+            color: 'var(--text)',
+            boxShadow: '0 12px 32px rgba(15,23,42,0.18)',
+            fontSize: 13.5,
+            fontWeight: 500,
+            maxWidth: 360,
+          }}
+        >
+          {toast.type === 'warning' && <AlertTriangle size={16} style={{ color: '#d97706', flexShrink: 0 }} />}
+          {toast.type === 'success' && <Check size={16} style={{ color: '#059669', flexShrink: 0 }} />}
+          <span>{toast.message}</span>
+          <button
+            className="ptm-iconbtn"
+            onClick={() => setToast(null)}
+            style={{ marginLeft: 4 }}
+          >
+            <X size={14} />
+          </button>
+        </div>
       )}
     </div>
   )
@@ -789,9 +1269,11 @@ function AddBox({ onAdd, allTags, categories, colorForTag, setTagColor }) {
     title: '',
     category: '',
     priority: 'medium',
+    status: 'todo',
     dueDate: '',
     dueTime: '',
     tags: [],
+    notes: '',
     risk: '',
   }
   const [draft, setDraft] = useState(empty)
@@ -856,11 +1338,32 @@ function AddBox({ onAdd, allTags, categories, colorForTag, setTagColor }) {
             />
           </Field>
 
+          <Field label="Status">
+            <select
+              className="ptm-input"
+              value={draft.status}
+              onChange={(e) => set({ status: e.target.value })}
+            >
+              <option value="todo">To Do</option>
+              <option value="inprogress">In Progress</option>
+              <option value="completed">Completed</option>
+            </select>
+          </Field>
+
           <Field label="Due">
             <DatePicker
               date={draft.dueDate}
               time={draft.dueTime}
               onChange={(date, time) => set({ dueDate: date, dueTime: time })}
+            />
+          </Field>
+
+          <Field label="Notes" wide>
+            <input
+              className="ptm-input"
+              value={draft.notes}
+              onChange={(e) => set({ notes: e.target.value })}
+              placeholder="Optional description or action notes…"
             />
           </Field>
 
