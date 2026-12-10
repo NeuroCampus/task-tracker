@@ -10,8 +10,6 @@ import { supabase } from './supabaseClient'
 //           primary key (user_id, key))
 // RLS guarantees a user can only read/write rows where auth.uid() = user_id.
 export function makeStorage(userId) {
-  const lsKey = (key) => `amc_kv:${userId}:${key}`
-
   return {
     // Returns the stored string value for `key`, or null if absent.
     async get(key) {
@@ -22,31 +20,14 @@ export function makeStorage(userId) {
         .eq('key', key)
         .maybeSingle()
       if (error) {
-        console.error('storage.get error (using localStorage fallback)', key, error)
-        try {
-          return localStorage.getItem(lsKey(key))
-        } catch {
-          return null
-        }
-      }
-      if (data && data.value != null) {
-        try {
-          localStorage.setItem(lsKey(key), data.value)
-        } catch {}
-        return data.value
-      }
-      try {
-        return localStorage.getItem(lsKey(key))
-      } catch {
+        console.error('storage.get error', key, error)
         return null
       }
+      return data ? data.value : null
     },
 
     // Upserts `value` (a string) under `key` for this user.
     async set(key, value) {
-      try {
-        localStorage.setItem(lsKey(key), value)
-      } catch {}
       const { error } = await supabase.from('app_kv').upsert(
         {
           user_id: userId,
@@ -57,15 +38,13 @@ export function makeStorage(userId) {
         { onConflict: 'user_id,key' }
       )
       if (error) {
-        console.error('storage.set error (saved to localStorage fallback)', key, error)
+        console.error('storage.set error', key, error)
+        throw error
       }
     },
 
     // Removes a key for this user.
     async delete(key) {
-      try {
-        localStorage.removeItem(lsKey(key))
-      } catch {}
       const { error } = await supabase
         .from('app_kv')
         .delete()
@@ -73,6 +52,7 @@ export function makeStorage(userId) {
         .eq('key', key)
       if (error) {
         console.error('storage.delete error', key, error)
+        throw error
       }
     },
 

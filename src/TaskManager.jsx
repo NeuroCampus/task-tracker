@@ -158,7 +158,13 @@ function useSyncedState(storageProp) {
     })()
 
     const unsub = storage.subscribe(({ key, value }) => {
-      if (value == null) return
+      if (value == null) {
+        if (key === TASKS_KEY) {
+          lastSaved.current[TASKS_KEY] = '[]'
+          setTasks([])
+        }
+        return
+      }
       if (value === lastSaved.current[key]) return // our own echo
       lastSaved.current[key] = value
       try {
@@ -682,7 +688,7 @@ export default function TaskManager({ storage, userEmail, onSignOut }) {
       >
         <div
           style={{
-            maxWidth: 1100,
+            maxWidth: 1360,
             margin: '0 auto',
             padding: '10px 16px',
             display: 'flex',
@@ -781,7 +787,7 @@ export default function TaskManager({ storage, userEmail, onSignOut }) {
         </div>
       </nav>
 
-      <div style={{ position: 'relative', zIndex: 1, maxWidth: 1100, margin: '0 auto', padding: '24px 20px 80px' }}>
+      <div style={{ position: 'relative', zIndex: 1, maxWidth: 1360, margin: '0 auto', padding: '24px 20px 80px' }}>
         {/* Header */}
         <header
           style={{
@@ -878,7 +884,11 @@ export default function TaskManager({ storage, userEmail, onSignOut }) {
 
         {/* Add box */}
         <AddBox
-          onAdd={addTask}
+          onAdd={(t) => {
+            addTask(t)
+            showToast('success', 'Task added.')
+          }}
+          onError={(msg) => showToast('warning', msg)}
           allTags={allTags}
           categories={categories}
           colorForTag={colorForTag}
@@ -1328,7 +1338,20 @@ function EmptyState() {
 // ===========================================================================
 // Add box (always-visible title + Add; details expand on hover/focus)
 // ===========================================================================
-function AddBox({ onAdd, allTags, categories, colorForTag, setTagColor }) {
+function validateTaskFields(d) {
+  const errors = {}
+  if (!d.title || !d.title.trim()) errors.title = 'Title is required'
+  if (!d.category || !d.category.trim()) errors.category = 'Category is required'
+  if (!d.dueDate) errors.dueDate = 'Due date is required'
+  const keys = Object.keys(errors)
+  return {
+    ok: keys.length === 0,
+    errors,
+    message: keys.length ? `Please fill required fields: ${Object.values(errors).join(', ')}.` : '',
+  }
+}
+
+function AddBox({ onAdd, onError, allTags, categories, colorForTag, setTagColor }) {
   const empty = {
     title: '',
     category: '',
@@ -1343,24 +1366,37 @@ function AddBox({ onAdd, allTags, categories, colorForTag, setTagColor }) {
     risk: '',
   }
   const [draft, setDraft] = useState(empty)
+  const [errors, setErrors] = useState({})
   const titleRef = useRef(null)
 
-  const set = (patch) => setDraft((d) => ({ ...d, ...patch }))
+  const set = (patch) => {
+    setDraft((d) => ({ ...d, ...patch }))
+    setErrors((e) => {
+      const next = { ...e }
+      Object.keys(patch).forEach((k) => delete next[k])
+      return next
+    })
+  }
 
   function commit() {
-    const title = draft.title.trim()
-    if (!title) {
-      titleRef.current?.focus()
+    const check = validateTaskFields(draft)
+    if (!check.ok) {
+      setErrors(check.errors)
+      onError?.(check.message)
+      if (check.errors.title) titleRef.current?.focus()
       return
     }
-    onAdd({ ...draft, title })
+    onAdd({ ...draft, title: draft.title.trim(), category: draft.category.trim(), addressTo: draft.addressTo.trim() })
     setDraft(empty)
+    setErrors({})
     // Refocus title for rapid add; box stays expanded because focus stays in.
     requestAnimationFrame(() => titleRef.current?.focus())
   }
 
+  const hasErrors = Object.keys(errors).length > 0
+
   return (
-    <div className="ptm-addbox">
+    <div className="ptm-addbox" data-has-errors={hasErrors || undefined}>
       <div className="ptm-addrow">
         <input
           ref={titleRef}
@@ -1373,7 +1409,8 @@ function AddBox({ onAdd, allTags, categories, colorForTag, setTagColor }) {
               commit()
             }
           }}
-          placeholder="Add a task…"
+          placeholder="Add a task title * (required)…"
+          style={errors.title ? { boxShadow: 'inset 0 0 0 1.5px #dc2626', borderRadius: 8 } : undefined}
         />
         <button className="ptm-addbtn" onClick={commit}>
           <Plus size={16} /> Add
@@ -1382,13 +1419,14 @@ function AddBox({ onAdd, allTags, categories, colorForTag, setTagColor }) {
 
       <div className="ptm-details">
         <div className="ptm-details-inner">
-          <Field label="Category">
+          <Field label="Category" required>
             <input
               className="ptm-input"
               list="ptm-cats"
               value={draft.category}
               onChange={(e) => set({ category: e.target.value })}
-              placeholder="e.g. Work"
+              placeholder="e.g. Work, Academics"
+              style={errors.category ? { borderColor: '#dc2626' } : undefined}
             />
             <datalist id="ptm-cats">
               {categories.map((c) => (
@@ -1397,14 +1435,14 @@ function AddBox({ onAdd, allTags, categories, colorForTag, setTagColor }) {
             </datalist>
           </Field>
 
-          <Field label="Priority">
+          <Field label="Priority" required>
             <PrioritySelect
               value={draft.priority}
               onChange={(p) => set({ priority: p })}
             />
           </Field>
 
-          <Field label="Status">
+          <Field label="Status" required>
             <select
               className="ptm-input"
               value={draft.status}
@@ -1416,12 +1454,14 @@ function AddBox({ onAdd, allTags, categories, colorForTag, setTagColor }) {
             </select>
           </Field>
 
-          <Field label="Due Date">
-            <DatePicker
-              date={draft.dueDate}
-              time={draft.dueTime}
-              onChange={(date, time) => set({ dueDate: date, dueTime: time })}
-            />
+          <Field label="Due Date" required>
+            <div style={errors.dueDate ? { border: '1px solid #dc2626', borderRadius: 10 } : undefined}>
+              <DatePicker
+                date={draft.dueDate}
+                time={draft.dueTime}
+                onChange={(date, time) => set({ dueDate: date, dueTime: time })}
+              />
+            </div>
           </Field>
 
           <Field label="Due Time">
@@ -1482,7 +1522,7 @@ function AddBox({ onAdd, allTags, categories, colorForTag, setTagColor }) {
   )
 }
 
-function Field({ label, children, wide }) {
+function Field({ label, required, children, wide }) {
   return (
     <div style={{ gridColumn: wide ? '1 / -1' : 'auto' }}>
       <label
@@ -1496,6 +1536,7 @@ function Field({ label, children, wide }) {
         }}
       >
         {label}
+        {required && <span style={{ color: '#dc2626', marginLeft: 3, fontWeight: 700 }}>*</span>}
       </label>
       {children}
     </div>
@@ -1952,30 +1993,48 @@ function TaskForm({
     notes: initial.notes || '',
     risk: initial.risk || '',
   })
-  const set = (patch) => setD((x) => ({ ...x, ...patch }))
+  const [errors, setErrors] = useState({})
+  const set = (patch) => {
+    setD((x) => ({ ...x, ...patch }))
+    setErrors((e) => {
+      const next = { ...e }
+      Object.keys(patch).forEach((k) => delete next[k])
+      return next
+    })
+  }
 
   const submit = () => {
-    if (!d.title.trim()) return
-    onSubmit({ ...d, title: d.title.trim() })
+    const check = validateTaskFields(d)
+    if (!check.ok) {
+      setErrors(check.errors)
+      return
+    }
+    onSubmit({ ...d, title: d.title.trim(), category: d.category.trim(), addressTo: d.addressTo.trim() })
   }
 
   return (
     <div style={{ display: 'grid', gap: 14 }}>
       {mode === 'edit' && <h3 style={{ margin: 0 }}>Edit task</h3>}
+      {Object.keys(errors).length > 0 && (
+        <div style={{ fontSize: 12.5, color: '#dc2626', background: 'rgba(220,38,38,0.08)', border: '1px solid rgba(220,38,38,0.25)', padding: '8px 10px', borderRadius: 8 }}>
+          Please fill in all required fields marked with *.
+        </div>
+      )}
       <input
         className="ptm-input"
         value={d.title}
         onChange={(e) => set({ title: e.target.value })}
-        placeholder="Title"
-        style={{ fontSize: 15, fontWeight: 600 }}
+        placeholder="Title *"
+        style={{ fontSize: 15, fontWeight: 600, ...(errors.title ? { borderColor: '#dc2626' } : {}) }}
       />
       <div className="ptm-edit-grid">
-        <Field label="Category">
+        <Field label="Category" required>
           <input
             className="ptm-input"
             list="ptm-cats-edit"
             value={d.category}
             onChange={(e) => set({ category: e.target.value })}
+            style={errors.category ? { borderColor: '#dc2626' } : undefined}
           />
           <datalist id="ptm-cats-edit">
             {categories.map((c) => (
@@ -1983,7 +2042,7 @@ function TaskForm({
             ))}
           </datalist>
         </Field>
-        <Field label="Status">
+        <Field label="Status" required>
           <select
             className="ptm-input"
             value={d.status}
@@ -1996,15 +2055,17 @@ function TaskForm({
             ))}
           </select>
         </Field>
-        <Field label="Priority">
+        <Field label="Priority" required>
           <PrioritySelect value={d.priority} onChange={(p) => set({ priority: p })} />
         </Field>
-        <Field label="Due Date">
-          <DatePicker
-            date={d.dueDate}
-            time={d.dueTime}
-            onChange={(date, time) => set({ dueDate: date, dueTime: time })}
-          />
+        <Field label="Due Date" required>
+          <div style={errors.dueDate ? { border: '1px solid #dc2626', borderRadius: 10 } : undefined}>
+            <DatePicker
+              date={d.dueDate}
+              time={d.dueTime}
+              onChange={(date, time) => set({ dueDate: date, dueTime: time })}
+            />
+          </div>
         </Field>
         <Field label="Due Time">
           <TimePicker12h
@@ -2692,7 +2753,7 @@ function StyleBlock() {
   /* overflow flips back to hidden immediately on collapse so the animation clips */
   transition: max-height 0.3s ease, opacity 0.3s ease, margin-top 0.3s ease, overflow 0s;
 }
-.ptm-addbox:hover .ptm-details, .ptm-addbox:focus-within .ptm-details {
+.ptm-addbox:hover .ptm-details, .ptm-addbox:focus-within .ptm-details, .ptm-addbox[data-has-errors="true"] .ptm-details {
   max-height: 520px; opacity: 1; margin-top: 14px;
   /* once fully expanded, let the calendar / tag popups overflow the box */
   overflow: visible;
@@ -2860,7 +2921,8 @@ function StyleBlock() {
 
 /* Table */
 .ptm-table-wrap { overflow-x: auto; -webkit-overflow-scrolling: touch; width: 100%; }
-.ptm-table { width: 100%; min-width: 680px; border-collapse: collapse; font-size: 13px; }
+.ptm-table { width: 100%; min-width: 760px; border-collapse: collapse; font-size: 13px; }
+.ptm-table td:nth-child(5), .ptm-table td:nth-child(5) span { white-space: nowrap; }
 .ptm-edit-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
 .ptm-table th { text-align: center; padding: 12px 12px; color: var(--muted); font-weight: 600; border-bottom: 1px solid var(--border); white-space: nowrap; }
 .ptm-table td { padding: 11px 12px; border-bottom: 1px solid var(--border); vertical-align: top; }
@@ -2888,7 +2950,19 @@ function StyleBlock() {
 }
 @media (max-width: 720px) {
   .ptm-details-inner { grid-template-columns: 1fr 1fr; }
-  .ptm-board { grid-template-columns: 1fr; }
+  .ptm-board {
+    display: flex !important;
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+    scroll-snap-type: x mandatory;
+    gap: 12px;
+    padding-bottom: 8px;
+  }
+  .ptm-col {
+    flex: 0 0 84vw;
+    max-width: 340px;
+    scroll-snap-align: start;
+  }
   .ptm-seg-label { display: none; }
 }
 @media (max-width: 520px) {
