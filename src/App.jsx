@@ -59,19 +59,11 @@ function Authed({ session }) {
   // effects, so TaskManager's mount effect would otherwise see no storage.
   if (window.storage !== storage) window.storage = storage
 
-  useEffect(() => {
-    window.storage = storage
-    return () => {
-      if (window.storage === storage) delete window.storage
-    }
-  }, [storage])
-
   return (
     <div style={{ minHeight: '100vh' }}>
-      {/* window.storage is set synchronously above before first paint of
-          TaskManager's effects; key remounts per user. */}
       <TaskManager
         key={user.id}
+        storage={storage}
         userEmail={user.email}
         onSignOut={() => supabase.auth.signOut()}
       />
@@ -164,69 +156,186 @@ function AuthScreen() {
   }
 
   return (
-    <Centered>
-      <form onSubmit={submit} style={cardStyle}>
-        <div style={{ textAlign: 'center', marginBottom: 18 }}>
+    <div
+      style={{
+        minHeight: '100vh',
+        position: 'relative',
+        display: 'flex',
+        alignItems: 'center',
+        justifyContent: 'center',
+        padding: '32px 20px',
+        backgroundColor: '#f6f8fc',
+        backgroundImage: `linear-gradient(135deg, rgba(246,248,252,0.88) 0%, rgba(238,242,250,0.76) 50%, rgba(246,248,252,0.86) 100%), url('/amc-campus-bg.webp'), url('/amc-campus-bg.jpg')`,
+        backgroundSize: 'cover',
+        backgroundPosition: 'center bottom',
+        backgroundRepeat: 'no-repeat',
+        color: '#0f172a',
+        fontFamily:
+          "-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif",
+      }}
+    >
+      <style>{`@media (max-width: 768px) { .amc-login-info { display: none !important; } }`}</style>
+      <div
+        style={{
+          width: '100%',
+          maxWidth: 1000,
+          display: 'grid',
+          gridTemplateColumns: 'repeat(auto-fit, minmax(300px, 1fr))',
+          gap: 36,
+          alignItems: 'center',
+        }}
+      >
+        {/* Left side info (hidden on mobile) */}
+        <div className="amc-login-info" style={{ padding: '8px 4px' }}>
           <div
             style={{
-              width: 48,
-              height: 48,
-              borderRadius: 14,
-              background: accent,
               display: 'inline-flex',
               alignItems: 'center',
-              justifyContent: 'center',
-              color: '#fff',
-              marginBottom: 12,
+              gap: 8,
+              padding: '6px 12px',
+              borderRadius: 999,
+              background: 'rgba(30, 34, 170, 0.08)',
+              color: '#1e22aa',
+              fontSize: 12,
+              fontWeight: 700,
+              letterSpacing: 0.4,
+              marginBottom: 16,
             }}
           >
-            <CheckCircle2 size={26} />
+            AMC INSTITUTIONS · NAAC A+ | NBA ACCREDITED
           </div>
-          <h1 style={{ margin: 0, fontSize: 22 }}>
-            {mode === 'signup'
-              ? 'Create account'
-              : mode === 'forgot'
-                ? 'Reset password'
-                : 'Welcome back'}
+          <h1
+            style={{
+              margin: '0 0 12px',
+              fontSize: 'clamp(28px, 4vw, 40px)',
+              lineHeight: 1.15,
+              letterSpacing: -0.8,
+              color: '#0f172a',
+            }}
+          >
+            Daily Task{' '}
+            <span style={{ color: '#1e22aa' }}>Tracker</span>
           </h1>
-          <p style={{ margin: '6px 0 0', opacity: 0.6, fontSize: 13 }}>
-            Your personal task manager
+          <p
+            style={{
+              margin: '0 0 22px',
+              fontSize: 15.5,
+              lineHeight: 1.6,
+              color: '#475569',
+              maxWidth: 440,
+            }}
+          >
+            Organize your daily activities, track deadlines with smart alerts,
+            manage Kanban boards, and export formatted Excel reports — all synced
+            in real time.
           </p>
+          <div
+            style={{
+              display: 'grid',
+              gap: 10,
+              fontSize: 13.5,
+              color: '#334155',
+            }}
+          >
+            <div>• Kanban Board, List &amp; Table views</div>
+            <div>• Approaching &amp; overdue deadline alerts</div>
+            <div>• Date-wise filtering &amp; styled Excel export</div>
+          </div>
         </div>
 
-        <label style={labelStyle}>Email</label>
-        <input
-          type="email"
-          required
-          value={email}
-          onChange={(e) => setEmail(e.target.value)}
-          placeholder="you@example.com"
-          style={inputStyle}
-          autoComplete="email"
-        />
-
-        {mode !== 'forgot' && (
-          <>
-            <label style={labelStyle}>Password</label>
-            <input
-              type="password"
-              required
-              minLength={6}
-              value={password}
-              onChange={(e) => setPassword(e.target.value)}
-              placeholder="••••••••"
-              style={inputStyle}
-              autoComplete={
-                mode === 'signup' ? 'new-password' : 'current-password'
-              }
+        {/* Right side transparent glassmorphic login card with AMC logo */}
+        <form
+          onSubmit={submit}
+          style={{
+            width: '100%',
+            maxWidth: 420,
+            justifySelf: 'center',
+            padding: '28px 26px',
+            borderRadius: 18,
+            background: 'rgba(255, 255, 255, 0.72)',
+            backdropFilter: 'blur(18px)',
+            WebkitBackdropFilter: 'blur(18px)',
+            border: '1px solid rgba(255, 255, 255, 0.85)',
+            boxShadow: '0 20px 50px rgba(15, 23, 42, 0.10)',
+            color: '#0f172a',
+          }}
+        >
+          <div style={{ textAlign: 'center', marginBottom: 18 }}>
+            <img
+              src="/amc-institutions-logo.jpg"
+              alt="AMC Institutions Logo"
+              style={{
+                maxWidth: 210,
+                width: '100%',
+                height: 'auto',
+                objectFit: 'contain',
+                borderRadius: 8,
+                marginBottom: 14,
+              }}
             />
-          </>
-        )}
+            <h2 style={{ margin: 0, fontSize: 20, fontWeight: 700, color: '#0f172a' }}>
+              {mode === 'signup'
+                ? 'Create account'
+                : mode === 'forgot'
+                  ? 'Reset password'
+                  : 'Sign in to continue'}
+            </h2>
+            <p style={{ margin: '4px 0 0', color: '#64748b', fontSize: 13 }}>
+              AMC Daily Task Tracker
+            </p>
+          </div>
 
-        {error && <div style={errBox}>{error}</div>}
-        {notice && <div style={noticeBox}>{notice}</div>}
+          <label style={{ ...labelStyle, color: '#334155' }}>Email</label>
+          <input
+            type="email"
+            required
+            value={email}
+            onChange={(e) => setEmail(e.target.value)}
+            placeholder="you@amceducation.in"
+            style={{
+              ...inputStyle,
+              background: 'rgba(255,255,255,0.85)',
+              border: '1px solid rgba(15,23,42,0.14)',
+              color: '#0f172a',
+            }}
+            autoComplete="email"
+          />
 
-        <button type="submit" disabled={busy} style={primaryBtn}>
+          {mode !== 'forgot' && (
+            <>
+              <label style={{ ...labelStyle, color: '#334155' }}>Password</label>
+              <input
+                type="password"
+                required
+                minLength={6}
+                value={password}
+                onChange={(e) => setPassword(e.target.value)}
+                placeholder="••••••••"
+                style={{
+                  ...inputStyle,
+                  background: 'rgba(255,255,255,0.85)',
+                  border: '1px solid rgba(15,23,42,0.14)',
+                  color: '#0f172a',
+                }}
+                autoComplete={
+                  mode === 'signup' ? 'new-password' : 'current-password'
+                }
+              />
+            </>
+          )}
+
+          {error && <div style={errBox}>{error}</div>}
+          {notice && <div style={noticeBox}>{notice}</div>}
+
+          <button
+            type="submit"
+            disabled={busy}
+            style={{
+              ...primaryBtn,
+              background: '#1e22aa',
+              boxShadow: '0 8px 20px rgba(30, 34, 170, 0.24)',
+            }}
+          >
           {busy ? (
             <Loader2 size={16} className="ptm-spin" />
           ) : mode === 'signup' ? (
@@ -276,7 +385,8 @@ function AuthScreen() {
           )}
         </div>
       </form>
-    </Centered>
+      </div>
+    </div>
   )
 
   function switchTo(next) {

@@ -78,6 +78,17 @@ function isOverdue(task) {
   return dt.getTime() < Date.now()
 }
 
+function formatTime12h(hhmm) {
+  if (!hhmm) return ''
+  const [hStr, mStr] = hhmm.split(':')
+  let h = parseInt(hStr, 10)
+  const m = mStr || '00'
+  if (Number.isNaN(h)) return hhmm
+  const ampm = h >= 12 ? 'PM' : 'AM'
+  h = h % 12 || 12
+  return `${h}:${m} ${ampm}`
+}
+
 function formatDue(task) {
   if (!task.dueDate) return ''
   const [y, m, d] = task.dueDate.split('-').map(Number)
@@ -85,7 +96,7 @@ function formatDue(task) {
   const opts = { month: 'short', day: 'numeric' }
   if (y !== new Date().getFullYear()) opts.year = 'numeric'
   let s = dt.toLocaleDateString(undefined, opts)
-  if (task.dueTime) s += ` ${task.dueTime}`
+  if (task.dueTime) s += ` · ${formatTime12h(task.dueTime)}`
   return s
 }
 
@@ -98,7 +109,7 @@ function hashIndex(str, mod) {
 // ===========================================================================
 // Storage hook: load, save, realtime-subscribe, echo suppression.
 // ===========================================================================
-function useSyncedState() {
+function useSyncedState(storageProp) {
   const [tasks, setTasks] = useState([])
   const [prefs, setPrefs] = useState({
     dark: false,
@@ -114,9 +125,8 @@ function useSyncedState() {
 
   // Initial load + subscription.
   useEffect(() => {
-    const storage = window.storage
+    const storage = storageProp || window.storage
     if (!storage) {
-      // Should not happen (App sets it before mount) but fail soft.
       setLoaded(true)
       return
     }
@@ -143,7 +153,7 @@ function useSyncedState() {
       setLoaded(true)
       // Allow saves only after the first state settles.
       requestAnimationFrame(() => {
-        ready.current = true
+        if (alive) ready.current = true
       })
     })()
 
@@ -160,27 +170,30 @@ function useSyncedState() {
 
     return () => {
       alive = false
+      ready.current = false
       if (unsub) unsub()
     }
-  }, [])
+  }, [storageProp])
 
   // Persist tasks.
   useEffect(() => {
     if (!ready.current) return
+    const storage = storageProp || window.storage
     const s = JSON.stringify(tasks)
     if (s === lastSaved.current[TASKS_KEY]) return
     lastSaved.current[TASKS_KEY] = s
-    window.storage?.set(TASKS_KEY, s)
-  }, [tasks])
+    storage?.set(TASKS_KEY, s)
+  }, [tasks, storageProp])
 
   // Persist prefs.
   useEffect(() => {
     if (!ready.current) return
+    const storage = storageProp || window.storage
     const s = JSON.stringify(prefs)
     if (s === lastSaved.current[PREFS_KEY]) return
     lastSaved.current[PREFS_KEY] = s
-    window.storage?.set(PREFS_KEY, s)
-  }, [prefs])
+    storage?.set(PREFS_KEY, s)
+  }, [prefs, storageProp])
 
   return { tasks, setTasks, prefs, setPrefs, loaded }
 }
@@ -224,8 +237,8 @@ function themeVars(dark) {
 // ===========================================================================
 // Main component
 // ===========================================================================
-export default function TaskManager({ userEmail, onSignOut }) {
-  const { tasks, setTasks, prefs, setPrefs, loaded } = useSyncedState()
+export default function TaskManager({ storage, userEmail, onSignOut }) {
+  const { tasks, setTasks, prefs, setPrefs, loaded } = useSyncedState(storage)
 
   const [statusFilter, setStatusFilter] = useState('all') // all|today|upcoming|inprogress|completed
   const [categoryFilter, setCategoryFilter] = useState(null)
@@ -238,11 +251,32 @@ export default function TaskManager({ userEmail, onSignOut }) {
   const toastTimerRef = useRef(null)
   const notifiedRef = useRef(new Set())
 
+  const playAlertSound = useCallback((type = 'info') => {
+    try {
+      const AudioCtx = window.AudioContext || window.webkitAudioContext
+      if (!AudioCtx) return
+      const ctx = new AudioCtx()
+      const now = ctx.currentTime
+      const osc = ctx.createOscillator()
+      const gain = ctx.createGain()
+      osc.type = 'sine'
+      osc.frequency.setValueAtTime(type === 'warning' ? 660 : 587.33, now)
+      osc.frequency.setValueAtTime(type === 'warning' ? 880 : 783.99, now + 0.12)
+      gain.gain.setValueAtTime(0.08, now)
+      gain.gain.exponentialRampToValueAtTime(0.001, now + 0.35)
+      osc.connect(gain)
+      gain.connect(ctx.destination)
+      osc.start(now)
+      osc.stop(now + 0.36)
+    } catch {}
+  }, [])
+
   const showToast = useCallback((type, message) => {
     setToast({ type, message })
+    if (type === 'warning') playAlertSound('warning')
     if (toastTimerRef.current) clearTimeout(toastTimerRef.current)
     toastTimerRef.current = setTimeout(() => setToast(null), 4000)
-  }, [])
+  }, [playAlertSound])
 
   const dark = prefs.dark
   const view = prefs.view
@@ -345,6 +379,9 @@ export default function TaskManager({ userEmail, onSignOut }) {
         const hay = [
           t.title,
           t.category,
+          t.addressTo,
+          t.outcome,
+          t.notes,
           t.risk,
           ...(t.tags || []),
         ]
@@ -384,6 +421,7 @@ export default function TaskManager({ userEmail, onSignOut }) {
         if (!dt) return
         if (dt.getTime() <= now && !notifiedRef.current.has(t.id)) {
           notifiedRef.current.add(t.id)
+          playAlertSound('warning')
           try {
             new Notification('Task due: ' + t.title, {
               body: t.category ? `Category: ${t.category}` : 'Due now',
@@ -398,12 +436,25 @@ export default function TaskManager({ userEmail, onSignOut }) {
   }, [prefs.notify, tasks])
 
   async function toggleNotify() {
-    if (!prefs.notify && typeof Notification !== 'undefined') {
-      if (Notification.permission === 'default') {
-        await Notification.requestPermission()
+    if (!prefs.notify) {
+      if (typeof Notification === 'undefined') {
+        showToast('warning', 'Browser notifications are not supported in this browser.')
+        return
       }
+      let perm = Notification.permission
+      if (perm === 'default') {
+        perm = await Notification.requestPermission()
+      }
+      if (perm !== 'granted') {
+        showToast('warning', 'Notifications are blocked. Please allow them in your browser settings.')
+        return
+      }
+      setPref({ notify: true })
+      showToast('success', 'Notifications enabled.')
+    } else {
+      setPref({ notify: false })
+      showToast('info', 'Notifications muted.')
     }
-    setPref({ notify: !prefs.notify })
   }
 
   // --- deadline alerts (approaching & overdue) ----------------------------
@@ -442,7 +493,7 @@ export default function TaskManager({ userEmail, onSignOut }) {
     })
 
     // Title banner
-    ws.mergeCells('A1:I1')
+    ws.mergeCells('A1:K1')
     const titleCell = ws.getCell('A1')
     titleCell.value = `AMC Daily Task Tracker — Exported ${todayStr()}`
     titleCell.font = { name: 'Calibri', size: 14, bold: true, color: { argb: 'FFFFFFFF' } }
@@ -454,7 +505,7 @@ export default function TaskManager({ userEmail, onSignOut }) {
     const todoCount = filtered.filter((t) => t.status === 'todo').length
     const progCount = filtered.filter((t) => t.status === 'inprogress').length
     const doneCount = filtered.filter((t) => t.status === 'completed').length
-    ws.mergeCells('A2:I2')
+    ws.mergeCells('A2:K2')
     const sumCell = ws.getCell('A2')
     sumCell.value = `Total: ${filtered.length}   |   To Do: ${todoCount}   |   In Progress: ${progCount}   |   Completed: ${doneCount}`
     sumCell.font = { name: 'Calibri', size: 10, italic: true, color: { argb: 'FF334155' } }
@@ -465,7 +516,7 @@ export default function TaskManager({ userEmail, onSignOut }) {
     ws.getRow(3).height = 8
 
     // Header row
-    const headers = ['#', 'Title', 'Status', 'Priority', 'Category', 'Due Date', 'Due Time', 'Tags', 'Notes / Risk']
+    const headers = ['#', 'Title', 'Status', 'Priority', 'Category', 'Whom to Address', 'Expected Outcome', 'Due Date', 'Due Time', 'Tags', 'Notes / Risk']
     const headerRow = ws.getRow(4)
     headerRow.values = headers
     headerRow.height = 24
@@ -498,6 +549,8 @@ export default function TaskManager({ userEmail, onSignOut }) {
         statusLabel[t.status] || t.status || 'To Do',
         (t.priority || 'medium').toUpperCase(),
         t.category || '—',
+        t.addressTo || '—',
+        t.outcome || '—',
         t.dueDate || '—',
         t.dueTime || '—',
         (t.tags || []).join(', ') || '—',
@@ -523,16 +576,18 @@ export default function TaskManager({ userEmail, onSignOut }) {
 
     ws.columns = [
       { width: 6 },
-      { width: 34 },
+      { width: 32 },
       { width: 14 },
       { width: 12 },
-      { width: 18 },
-      { width: 14 },
-      { width: 12 },
+      { width: 16 },
       { width: 22 },
-      { width: 34 },
+      { width: 24 },
+      { width: 14 },
+      { width: 12 },
+      { width: 20 },
+      { width: 32 },
     ]
-    ws.autoFilter = { from: 'A4', to: 'I4' }
+    ws.autoFilter = { from: 'A4', to: 'K4' }
 
     const buf = await wb.xlsx.writeBuffer()
     const blob = new Blob([buf], {
@@ -577,6 +632,14 @@ export default function TaskManager({ userEmail, onSignOut }) {
     >
       <StyleBlock />
 
+      <style>{`
+        @media (max-width: 640px) {
+          .ptm-nav-email { display: none !important; }
+          .ptm-nav-subtitle { display: none !important; }
+          .ptm-signout-text { display: none !important; }
+          .ptm-toolbar-spacer { display: none !important; }
+        }
+      `}</style>
       {/* Responsive AMC campus background image + soft gradient overlay */}
       <div
         aria-hidden="true"
@@ -621,22 +684,22 @@ export default function TaskManager({ userEmail, onSignOut }) {
           style={{
             maxWidth: 1100,
             margin: '0 auto',
-            padding: '10px 20px',
+            padding: '10px 16px',
             display: 'flex',
             alignItems: 'center',
             justifyContent: 'space-between',
-            gap: 12,
-            flexWrap: 'wrap',
+            gap: 10,
+            flexWrap: 'nowrap',
           }}
         >
           <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
             <img
-              src="/AMC Logo.jpg"
+              src="/amc-institutions-logo.jpg"
               onError={(e) => {
                 e.currentTarget.onerror = null
-                e.currentTarget.src = '/amc-college-lg.webp'
+                e.currentTarget.src = '/AMC Logo.jpg'
               }}
-              alt="AMC Logo"
+              alt="AMC Institutions Logo"
               style={{
                 height: 34,
                 width: 'auto',
@@ -646,7 +709,7 @@ export default function TaskManager({ userEmail, onSignOut }) {
                 flexShrink: 0,
               }}
             />
-            <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+            <div className="ptm-nav-subtitle" style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
               <span style={{ color: 'var(--border2)', fontSize: 14 }}>|</span>
               <span style={{ fontSize: 13, color: 'var(--muted)', fontWeight: 600 }}>
                 Daily Task Tracker
@@ -657,6 +720,7 @@ export default function TaskManager({ userEmail, onSignOut }) {
           <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
             {userEmail && (
               <span
+                className="ptm-nav-email"
                 style={{
                   fontSize: 12.5,
                   color: 'var(--muted)',
@@ -710,7 +774,7 @@ export default function TaskManager({ userEmail, onSignOut }) {
                   cursor: 'pointer',
                 }}
               >
-                <LogOut size={14} /> Sign out
+                <LogOut size={14} /> <span className="ptm-signout-text">Sign out</span>
               </button>
             )}
           </div>
@@ -851,7 +915,7 @@ export default function TaskManager({ userEmail, onSignOut }) {
             ))}
           </div>
 
-          <div style={{ flex: 1 }} />
+          <div className="ptm-toolbar-spacer" style={{ flex: 1 }} />
 
           <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
             <DatePicker
@@ -1272,6 +1336,8 @@ function AddBox({ onAdd, allTags, categories, colorForTag, setTagColor }) {
     status: 'todo',
     dueDate: '',
     dueTime: '',
+    addressTo: '',
+    outcome: '',
     tags: [],
     notes: '',
     risk: '',
@@ -1350,11 +1416,36 @@ function AddBox({ onAdd, allTags, categories, colorForTag, setTagColor }) {
             </select>
           </Field>
 
-          <Field label="Due">
+          <Field label="Due Date">
             <DatePicker
               date={draft.dueDate}
               time={draft.dueTime}
               onChange={(date, time) => set({ dueDate: date, dueTime: time })}
+            />
+          </Field>
+
+          <Field label="Due Time">
+            <TimePicker12h
+              value={draft.dueTime}
+              onChange={(t) => set({ dueTime: t })}
+            />
+          </Field>
+
+          <Field label="Whom to Address">
+            <input
+              className="ptm-input"
+              value={draft.addressTo}
+              onChange={(e) => set({ addressTo: e.target.value })}
+              placeholder="e.g. HOD, Principal, Team Lead"
+            />
+          </Field>
+
+          <Field label="Expected Outcome">
+            <input
+              className="ptm-input"
+              value={draft.outcome}
+              onChange={(e) => set({ outcome: e.target.value })}
+              placeholder="e.g. Signed approval / Report"
             />
           </Field>
 
@@ -1434,6 +1525,111 @@ function PrioritySelect({ value, onChange }) {
 // ===========================================================================
 // Custom date + time picker
 // ===========================================================================
+function TimePicker12h({ value, onChange }) {
+  const [h24, mStr] = (value || '').split(':')
+  const hasVal = Boolean(value && h24 !== undefined)
+  const hNum = hasVal ? parseInt(h24, 10) : 9
+  const ampm = hasVal ? (hNum >= 12 ? 'PM' : 'AM') : 'AM'
+  const h12 = hasVal ? String(hNum % 12 || 12) : ''
+  const min = hasVal ? (mStr || '00') : ''
+
+  const emit = (nextH12, nextMin, nextAmPm) => {
+    const h = parseInt(nextH12 || '9', 10)
+    const m = nextMin || '00'
+    let hOut = h % 12
+    if (nextAmPm === 'PM') hOut += 12
+    onChange(`${pad(hOut)}:${m}`)
+  }
+
+  return (
+    <div
+      className="ptm-input"
+      style={{
+        display: 'flex',
+        alignItems: 'center',
+        gap: 4,
+        padding: '4px 8px',
+        height: 36,
+      }}
+    >
+      <Clock size={13} style={{ color: 'var(--muted)', flexShrink: 0 }} />
+      <select
+        aria-label="Hour"
+        value={h12}
+        onChange={(e) => emit(e.target.value, min, ampm)}
+        style={{
+          border: 'none',
+          background: 'transparent',
+          color: h12 ? 'var(--text)' : 'var(--muted)',
+          fontSize: 12.5,
+          outline: 'none',
+          cursor: 'pointer',
+        }}
+      >
+        <option value="" disabled>
+          Hr
+        </option>
+        {Array.from({ length: 12 }, (_, i) => String(i + 1)).map((h) => (
+          <option key={h} value={h}>
+            {h}
+          </option>
+        ))}
+      </select>
+      <span style={{ color: 'var(--muted)', fontSize: 12 }}>:</span>
+      <select
+        aria-label="Minute"
+        value={min}
+        onChange={(e) => emit(h12 || '9', e.target.value, ampm)}
+        style={{
+          border: 'none',
+          background: 'transparent',
+          color: min ? 'var(--text)' : 'var(--muted)',
+          fontSize: 12.5,
+          outline: 'none',
+          cursor: 'pointer',
+        }}
+      >
+        <option value="" disabled>
+          Min
+        </option>
+        {['00', '05', '10', '15', '20', '25', '30', '35', '40', '45', '50', '55'].map((m) => (
+          <option key={m} value={m}>
+            {m}
+          </option>
+        ))}
+      </select>
+      <select
+        aria-label="AM or PM"
+        value={ampm}
+        onChange={(e) => emit(h12 || '9', min, e.target.value)}
+        style={{
+          border: 'none',
+          background: 'transparent',
+          color: 'var(--text)',
+          fontSize: 12,
+          fontWeight: 600,
+          outline: 'none',
+          cursor: 'pointer',
+          marginLeft: 'auto',
+        }}
+      >
+        <option value="AM">AM</option>
+        <option value="PM">PM</option>
+      </select>
+      {hasVal && (
+        <button
+          type="button"
+          className="ptm-iconbtn"
+          onClick={() => onChange('')}
+          title="Clear time"
+        >
+          <X size={12} />
+        </button>
+      )}
+    </div>
+  )
+}
+
 function DatePicker({ date, time, onChange }) {
   const [open, setOpen] = useState(false)
   const ref = useRef(null)
@@ -1570,7 +1766,7 @@ function DatePicker({ date, time, onChange }) {
                 </option>
               ))}
             </select>
-            <div style={{ flex: 1 }} />
+            <div className="ptm-toolbar-spacer" style={{ flex: 1 }} />
             <button type="button" className="ptm-textbtn" onClick={() => setOpen(false)}>
               Done
             </button>
@@ -1751,6 +1947,9 @@ function TaskForm({
     dueDate: initial.dueDate || '',
     dueTime: initial.dueTime || '',
     tags: initial.tags || [],
+    addressTo: initial.addressTo || '',
+    outcome: initial.outcome || '',
+    notes: initial.notes || '',
     risk: initial.risk || '',
   })
   const set = (patch) => setD((x) => ({ ...x, ...patch }))
@@ -1770,13 +1969,7 @@ function TaskForm({
         placeholder="Title"
         style={{ fontSize: 15, fontWeight: 600 }}
       />
-      <div
-        style={{
-          display: 'grid',
-          gridTemplateColumns: '1fr 1fr',
-          gap: 12,
-        }}
-      >
+      <div className="ptm-edit-grid">
         <Field label="Category">
           <input
             className="ptm-input"
@@ -1806,14 +1999,44 @@ function TaskForm({
         <Field label="Priority">
           <PrioritySelect value={d.priority} onChange={(p) => set({ priority: p })} />
         </Field>
-        <Field label="Due">
+        <Field label="Due Date">
           <DatePicker
             date={d.dueDate}
             time={d.dueTime}
             onChange={(date, time) => set({ dueDate: date, dueTime: time })}
           />
         </Field>
+        <Field label="Due Time">
+          <TimePicker12h
+            value={d.dueTime}
+            onChange={(t) => set({ dueTime: t })}
+          />
+        </Field>
+        <Field label="Whom to Address">
+          <input
+            className="ptm-input"
+            value={d.addressTo}
+            onChange={(e) => set({ addressTo: e.target.value })}
+            placeholder="e.g. HOD, Principal, Team Lead"
+          />
+        </Field>
+        <Field label="Expected Outcome">
+          <input
+            className="ptm-input"
+            value={d.outcome}
+            onChange={(e) => set({ outcome: e.target.value })}
+            placeholder="e.g. Signed approval / Report"
+          />
+        </Field>
       </div>
+      <Field label="Notes" wide>
+        <input
+          className="ptm-input"
+          value={d.notes}
+          onChange={(e) => set({ notes: e.target.value })}
+          placeholder="Optional description or action notes…"
+        />
+      </Field>
       <Field label="Tags" wide>
         <TagInput
           value={d.tags}
@@ -2063,15 +2286,7 @@ function BoardView({ tasks, colorForTag, onMove, onEdit, onPickCategory, onPickT
   const [overCol, setOverCol] = useState(null)
 
   return (
-    <div
-      style={{
-        display: 'grid',
-        gridTemplateColumns: 'repeat(3, 1fr)',
-        gap: 14,
-        alignItems: 'start',
-      }}
-      className="ptm-board"
-    >
+    <div className="ptm-board">
       {STATUSES.map((status) => {
         const col = tasks.filter((t) => t.status === status)
         return (
@@ -2254,7 +2469,7 @@ function TableView({ tasks, colorForTag, onUpdate, onEdit, onPickCategory, onPic
     setSort((s) => (s.key === k ? { key: k, dir: -s.dir } : { key: k, dir: 1 }))
 
   return (
-    <div className="ptm-card" style={{ padding: 0, overflowX: 'auto' }}>
+    <div className="ptm-card ptm-table-wrap" style={{ padding: 0 }}>
       <table className="ptm-table">
         <thead>
           <tr>
@@ -2624,9 +2839,13 @@ function StyleBlock() {
 .ptm-timesel { width: auto; padding: 5px 6px; }
 
 /* Board */
+.ptm-board {
+  display: grid; grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 14px; align-items: start;
+}
 .ptm-col {
   background: var(--panel); border: 1px solid var(--border); border-radius: 16px;
-  padding: 12px; transition: border-color 0.15s, background 0.15s;
+  padding: 12px; transition: border-color 0.15s, background 0.15s; min-width: 0;
 }
 .ptm-col[data-over="true"] { border-color: #8b5cf6; background: var(--panel2); }
 .ptm-col-head { display: flex; align-items: center; justify-content: space-between; font-weight: 700; font-size: 13px; margin-bottom: 12px; padding: 0 2px; }
@@ -2640,7 +2859,9 @@ function StyleBlock() {
 .ptm-bcard[data-overdue="true"] { border-color: rgba(239,68,68,0.5); }
 
 /* Table */
-.ptm-table { width: 100%; border-collapse: collapse; font-size: 13px; }
+.ptm-table-wrap { overflow-x: auto; -webkit-overflow-scrolling: touch; width: 100%; }
+.ptm-table { width: 100%; min-width: 680px; border-collapse: collapse; font-size: 13px; }
+.ptm-edit-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
 .ptm-table th { text-align: center; padding: 12px 12px; color: var(--muted); font-weight: 600; border-bottom: 1px solid var(--border); white-space: nowrap; }
 .ptm-table td { padding: 11px 12px; border-bottom: 1px solid var(--border); vertical-align: top; }
 .ptm-table tr:last-child td { border-bottom: none; }
@@ -2662,10 +2883,17 @@ function StyleBlock() {
 .ptm-modal-x { position: absolute; top: 12px; right: 12px; }
 @keyframes ptm-pop { from { transform: translateY(8px) scale(0.98); opacity: 0; } to { transform: none; opacity: 1; } }
 
+@media (max-width: 900px) {
+  .ptm-board { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
 @media (max-width: 720px) {
   .ptm-details-inner { grid-template-columns: 1fr 1fr; }
   .ptm-board { grid-template-columns: 1fr; }
   .ptm-seg-label { display: none; }
+}
+@media (max-width: 520px) {
+  .ptm-details-inner { grid-template-columns: 1fr; }
+  .ptm-edit-grid { grid-template-columns: 1fr; }
 }
 `}</style>
   )
